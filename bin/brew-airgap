@@ -1,0 +1,224 @@
+#!/bin/bash
+# brew-airgap: carry Homebrew packages from a Brewfile to an airgapped Mac.
+#
+#   brew airgap fetch [--file Brewfile] [--out bundle] [--target TAG]... [--no-update]
+#   brew airgap delta [--out bundle] [--output delta.tar] OLD-manifest.txt
+#
+# The bundle is a Homebrew cache (metadata + bottles) plus a snapshot of brew
+# itself and a self-contained install.sh. See README.md.
+set -euo pipefail
+
+die() { echo "brew-airgap: error: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+usage() { sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+src="${BASH_SOURCE[0]}"
+while [[ -L "${src}" ]]; do
+  link="$(readlink "${src}")"
+  if [[ "${link}" == /* ]]; then src="${link}"; else src="$(dirname "${src}")/${link}"; fi
+done
+installer="$(cd "$(dirname "${src}")/.." && pwd -P)/share/install.sh"
+[[ -f "${installer}" ]] || die "cannot find ${installer}"
+
+macos_version() {
+  case "${1#arm64_}" in
+    golden_gate) echo 27 ;; tahoe) echo 26 ;; sequoia) echo 15 ;; sonoma) echo 14 ;;
+    ventura) echo 13 ;; monterey) echo 12 ;; big_sur) echo 11 ;; *) return 1 ;;
+  esac
+}
+
+# Lines in $1 (a file of lines) that are not in $2.
+lines_not_in() { grep -vxFf "$2" "$1" || true; }
+
+cmd_fetch() {
+  local file=Brewfile out=bundle update=1 targets=() t
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --file) file="${2:?--file needs a path}"; shift ;;
+      --out) out="${2:?--out needs a directory}"; shift ;;
+      --target) targets+=("${2:?--target needs a tag}"); shift ;;
+      --no-update) update=0 ;;
+      -h|--help) usage ;;
+      *) die "unknown fetch argument: $1" ;;
+    esac
+    shift
+  done
+  [[ -f "${file}" ]] || die "no Brewfile at ${file}"
+  file="$(cd "$(dirname "${file}")" && pwd -P)/$(basename "${file}")"
+  local brew="${HOMEBREW_BREW_FILE:-$(command -v brew || true)}"
+  [[ -x "${brew}" ]] || die "brew not found"
+
+  local host
+  host="$(/bin/bash "${installer}" --tag)"
+  [[ "${host}" == arm64_* ]] || die "fetch must run on an Apple Silicon Mac"
+  [[ ${#targets[@]} -gt 0 ]] || targets=("${host}")
+  for t in "${targets[@]}"; do
+    macos_version "${t}" >/dev/null || die "unknown target tag: ${t}"
+    [[ "${t}" == arm64_* ]] || die "target ${t}: only arm64 targets are supported (brew cannot load another architecture's metadata; see README)"
+  done
+
+  mkdir -p "${out}/cache"
+  out="$(cd "${out}" && pwd -P)"
+  local cache="${out}/cache" work="${out}/.work"
+  rm -rf "${work}" && mkdir "${work}"
+  export HOMEBREW_CACHE="${cache}" HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1
+  unset HOMEBREW_FAKE_MACOS
+
+  if [[ "${update}" == 1 ]]; then
+    say "Updating Homebrew"
+    "${brew}" update
+  fi
+
+  # Brewfile entries. Only core formulae and casks can be carried.
+  "${brew}" bundle list --file "${file}" --formula >"${work}/formulae"
+  "${brew}" bundle list --file "${file}" --cask >"${work}/casks"
+  "${brew}" bundle list --file "${file}" --tap >"${work}/taps"
+  "${brew}" bundle list --file "${file}" --all | lines_not_in /dev/stdin "${work}/formulae" |
+    lines_not_in /dev/stdin "${work}/casks" | lines_not_in /dev/stdin "${work}/taps" >"${work}/other"
+  while read -r t; do
+    case "${t}" in homebrew/core|homebrew/cask) ;; *) die "third-party tap ${t} is not supported" ;; esac
+  done <"${work}/taps"
+  while read -r t; do echo "Warning: skipping unsupported Brewfile entry: ${t}" >&2; done <"${work}/other"
+  sed -i '' -e 's#^homebrew/core/##' "${work}/formulae"
+  sed -i '' -e 's#^homebrew/cask/##' "${work}/casks"
+  if grep -q / "${work}/formulae" "${work}/casks"; then die "third-party tap formulae/casks are not supported"; fi
+  local formulae=() casks=()
+  while read -r t; do formulae+=("${t}"); done <"${work}/formulae"
+  while read -r t; do casks+=("${t}"); done <"${work}/casks"
+  [[ ${#formulae[@]} -gt 0 || ${#casks[@]} -gt 0 ]] || die "Brewfile lists no formulae or casks"
+
+  # Per target: resolve the runtime closure with that target's metadata, check
+  # every formula has a bottle, fetch, and record the cache files to keep.
+  : >"${work}/keep"
+  local ver name closure path base rest m
+  for t in "${targets[@]}"; do
+    ver="$(macos_version "${t}")"
+    name="${t#arm64_}"
+    say "Target ${t}"
+    btag() {
+      if [[ "${t}" == "${host}" ]]; then "${brew}" "$@"; else HOMEBREW_FAKE_MACOS="${ver}" "${brew}" "$@"; fi
+    }
+    closure=()
+    if [[ ${#formulae[@]} -gt 0 ]]; then
+      btag deps --union --os "${name}" --arch arm --formula "${formulae[@]}" >"${work}/deps"
+    else
+      : >"${work}/deps"
+    fi
+    if [[ ${#casks[@]} -gt 0 ]]; then
+      btag deps --union --os "${name}" --arch arm --cask "${casks[@]}" >>"${work}/deps"
+    fi
+    while read -r m; do closure+=("${m}"); done < <(printf '%s\n' ${formulae[@]+"${formulae[@]}"} | cat - "${work}/deps" | sed '/^$/d' | sort -u)
+    [[ -f "${cache}/api/internal/packages.${t}.jws.json" ]] || die "brew did not load metadata for ${t}"
+
+    if [[ ${#closure[@]} -gt 0 ]]; then
+      btag --cache --formula "${closure[@]}" >"${work}/paths"
+      while read -r path; do
+        [[ "${path}" =~ \.bottle\.([0-9]+\.)?tar\.gz$ ]] || die "no ${t} bottle for: ${path##*--}"
+      done <"${work}/paths"
+      btag fetch --retry --formula "${closure[@]}"
+      while read -r path; do
+        [[ -f "${path}" ]] || die "fetch did not produce ${path}"
+        echo "${path}" >>"${work}/keep"
+        # The bottle's manifest: <hash>--<name>-<version>[-<rebuild>].bottle_manifest.json
+        base="${path##*/}"; base="${base#*--}"; rest="${base#*--}"; base="${base%%--*}"
+        [[ "${rest}" =~ ^(.+)\.[a-z0-9_]+\.bottle(\.([0-9]+))?\.tar\.gz$ ]] || die "unexpected bottle name ${path}"
+        rest="${BASH_REMATCH[1]}${BASH_REMATCH[3]:+-${BASH_REMATCH[3]}}"
+        for m in "${cache}/downloads/"*"--${base}-${rest}.bottle_manifest.json"; do
+          if [[ -f "${m}" ]]; then echo "${m}" >>"${work}/keep"; fi
+        done
+      done <"${work}/paths"
+    fi
+    if [[ ${#casks[@]} -gt 0 ]]; then
+      btag fetch --retry --cask "${casks[@]}"
+      btag --cache --cask "${casks[@]}" >>"${work}/keep"
+    fi
+    echo "${cache}/api/internal/packages.${t}.jws.json" >>"${work}/keep"
+  done
+
+  # Brew's own Ruby, which brew installs from $HOMEBREW_CACHE on first run.
+  local repo lib rver rtag rsha ruby brewline
+  repo="$("${brew}" --repo)"
+  brewline="$("${brew}" --version | sed -n '1s/^Homebrew //p') $(git -C "${repo}" rev-parse HEAD)"
+  lib="${repo}/Library/Homebrew/vendor"
+  rver="$(cat "${lib}/portable-ruby-version")"
+  rtag="$(sed -n 's/^ruby_TAG=//p' "${lib}/portable-ruby-arm64-darwin")"
+  rsha="$(sed -n 's/^ruby_SHA=//p' "${lib}/portable-ruby-arm64-darwin")"
+  ruby="${cache}/portable-ruby-${rver}.${rtag}.bottle.tar.gz"
+  if [[ ! -f "${ruby}" ]] || [[ "$(shasum -a 256 "${ruby}" | cut -d' ' -f1)" != "${rsha}" ]]; then
+    say "Downloading portable Ruby ${rver}"
+    curl -fsSL --retry 3 -H "Authorization: Bearer QQ==" -o "${ruby}.incomplete" \
+      "https://ghcr.io/v2/homebrew/core/portable-ruby/blobs/sha256:${rsha}"
+    [[ "$(shasum -a 256 "${ruby}.incomplete" | cut -d' ' -f1)" == "${rsha}" ]] || die "portable Ruby checksum mismatch"
+    mv "${ruby}.incomplete" "${ruby}"
+  fi
+  echo "${ruby}" >>"${work}/keep"
+
+  # Prune everything else from the cache: old versions, other tags' metadata,
+  # brew's sidecar/bootsnap caches and its absolute-path convenience symlinks.
+  say "Pruning cache"
+  find "${cache}" ! -type d >"${work}/all"
+  sort -u "${work}/keep" -o "${work}/keep"
+  lines_not_in "${work}/all" "${work}/keep" | while IFS= read -r path; do rm -f "${path}"; done
+  find "${cache}" -mindepth 1 -type d -empty -delete
+
+  # Snapshot brew itself (git-tracked files only), unless unchanged.
+  if [[ ! -f "${out}/homebrew.tar.gz" || "$(sed -n 's/^brew //p' "${out}/manifest.txt" 2>/dev/null)" != "${brewline}" ]]; then
+    say "Packing Homebrew ${brewline}"
+    git -C "${repo}" ls-files -z |
+      (cd "${repo}" && COPYFILE_DISABLE=1 tar --null --no-xattrs --no-mac-metadata -czf "${work}/homebrew.tar.gz" -T -)
+    mv "${work}/homebrew.tar.gz" "${out}/homebrew.tar.gz"
+  fi
+
+  {
+    echo "# generated by brew-airgap from ${file}"
+    for t in ${formulae[@]+"${formulae[@]}"}; do echo "brew \"${t}\""; done
+    for t in ${casks[@]+"${casks[@]}"}; do echo "cask \"${t}\""; done
+  } >"${out}/Brewfile"
+  cp "${installer}" "${out}/install.sh"
+  chmod 755 "${out}/install.sh"
+  rm -rf "${work}"
+
+  say "Writing manifest"
+  {
+    echo "# brew-airgap bundle manifest"
+    echo "brew ${brewline}"
+    echo "targets ${targets[*]}"
+    (cd "${out}" && find Brewfile install.sh homebrew.tar.gz cache -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256)
+  } >"${out}/manifest.txt.new"
+  mv "${out}/manifest.txt.new" "${out}/manifest.txt"
+  say "Bundle ready: ${out} ($(du -sh "${out}" | cut -f1))"
+}
+
+cmd_delta() {
+  local out=bundle output="" old=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out) out="${2:?--out needs a directory}"; shift ;;
+      --output|-o) output="${2:?--output needs a file}"; shift ;;
+      -h|--help) usage ;;
+      -*) die "unknown delta argument: $1" ;;
+      *) old="$1" ;;
+    esac
+    shift
+  done
+  [[ -f "${old}" ]] || die "usage: brew airgap delta [--out bundle] [--output file.tar] OLD-manifest.txt"
+  [[ -f "${out}/manifest.txt" ]] || die "no bundle at ${out}"
+  output="${output:-${PWD}/brew-airgap-delta-$(date +%Y%m%d-%H%M%S).tar}"
+  [[ "${output}" == /* ]] || output="${PWD}/${output}"
+  local list
+  list="$(mktemp -t brew-airgap)"
+  {
+    printf '%s\n' manifest.txt install.sh Brewfile
+    grep -E '^[0-9a-f]{64}  ' "${out}/manifest.txt" | lines_not_in /dev/stdin "${old}" | cut -c67-
+  } | awk '!seen[$0]++' >"${list}"
+  (cd "${out}" && COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "${output}" -T "${list}")
+  say "Wrote ${output}: $(wc -l <"${list}" | tr -d ' ') files, $(du -h "${output}" | cut -f1)"
+  rm -f "${list}"
+}
+
+case "${1:-}" in
+  fetch) shift; cmd_fetch "$@" ;;
+  delta) shift; cmd_delta "$@" ;;
+  -h|--help|help|"") usage ;;
+  *) die "unknown command: $1 (try --help)" ;;
+esac
